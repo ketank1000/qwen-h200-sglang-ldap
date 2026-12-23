@@ -1,0 +1,67 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: llm
+---
+# Hard limit: this project can never take more than one GPU.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: one-gpu-only
+  namespace: llm
+spec:
+  hard:
+    requests.nvidia.com/gpu: "1"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: model
+  namespace: llm
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: ${STORAGE_CLASS}
+  resources:
+    requests:
+      storage: 200Gi
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: download-model
+  namespace: llm
+spec:
+  backoffLimit: 5
+  template:
+    spec:
+      restartPolicy: OnFailure
+      nodeSelector:
+        kubernetes.io/hostname: ${NODE_NAME}
+      tolerations:
+        - {key: nvidia.com/gpu, operator: Exists}
+      containers:
+        - name: download
+          image: python:3.12-slim
+          env:
+            - {name: HF_HOME, value: /models/.hf}
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              pip install -q -U huggingface_hub
+              hf download albucino/Qwen3.8-Flash-Next-W4A16-FP8PLE \
+                --revision c6af9fee7ad2cb8ef44b534a99b8c1b81fb0f6da \
+                --local-dir /models/qwen
+              cd /models/qwen
+              python - <<'PY'
+              import json, os, sys
+              index = json.load(open("model.safetensors.index.json"))
+              need = set(index["weight_map"].values())
+              missing = sorted(f for f in need if not os.path.exists(f))
+              print("missing files:", missing or "none")
+              sys.exit(1 if missing else 0)
+              PY
+          volumeMounts:
+            - {name: model, mountPath: /models}
+      volumes:
+        - name: model
+          persistentVolumeClaim: {claimName: model}

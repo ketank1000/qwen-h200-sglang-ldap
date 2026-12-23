@@ -1,0 +1,260 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: db
+  namespace: llm
+spec:
+  clusterIP: None
+  selector: {app: db}
+  ports:
+    - port: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: db
+  namespace: llm
+spec:
+  serviceName: db
+  replicas: 1
+  selector:
+    matchLabels: {app: db}
+  template:
+    metadata:
+      labels: {app: db}
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: postgres
+          image: postgres:16
+          env:
+            - {name: POSTGRES_USER, value: litellm}
+            - {name: POSTGRES_DB, value: litellm}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: llm-secrets, key: POSTGRES_PASSWORD}
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: [pg_isready, -U, litellm]
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: ${STORAGE_CLASS}
+        resources:
+          requests:
+            storage: 20Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: litellm-config
+  namespace: llm
+data:
+  config.yaml: |
+    model_list:
+      - model_name: qwen3.8-flash
+        litellm_params:
+          model: hosted_vllm/qwen3.8-flash
+          api_base: http://sglang:30000/v1
+          api_key: os.environ/SGLANG_KEY
+    litellm_settings:
+      request_timeout: 600
+      set_verbose: false
+    general_settings:
+      master_key: os.environ/LITELLM_MASTER_KEY
+      database_url: os.environ/DATABASE_URL
+      proxy_batch_write_at: 60
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: litellm
+  namespace: llm
+spec:
+  replicas: 1                 # more than one copy also needs Redis
+  selector:
+    matchLabels: {app: litellm}
+  template:
+    metadata:
+      labels: {app: litellm}
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: litellm
+          image: ghcr.io/berriai/litellm:v1.114.2
+          args: ["--config", "/etc/litellm/config.yaml", "--port", "4000"]
+          env:
+            - {name: LITELLM_MODE, value: PRODUCTION}
+            - name: LITELLM_MASTER_KEY
+              valueFrom:
+                secretKeyRef: {name: llm-secrets, key: LITELLM_MASTER_KEY}
+            - name: LITELLM_SALT_KEY
+              valueFrom:
+                secretKeyRef: {name: llm-secrets, key: LITELLM_SALT_KEY}
+            - name: SGLANG_KEY
+              valueFrom:
+                secretKeyRef: {name: llm-secrets, key: SGLANG_KEY}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: llm-secrets, key: POSTGRES_PASSWORD}
+            - name: DATABASE_URL
+              value: postgresql://litellm:$(POSTGRES_PASSWORD)@db:5432/litellm
+          ports:
+            - containerPort: 4000
+          resources:
+            requests: {cpu: "1", memory: 4Gi}
+          startupProbe:
+            httpGet: {path: /health/readiness, port: 4000}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /health/readiness, port: 4000}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: {path: /health/liveness, port: 4000}
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
+          volumeMounts:
+            - name: config
+              mountPath: /etc/litellm
+      volumes:
+        - name: config
+          configMap:
+            name: litellm-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: litellm
+  namespace: llm
+spec:
+  selector: {app: litellm}
+  ports:
+    - port: 4000
+---
+# Only the proxy may talk to the model and the database.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: only-from-proxy
+  namespace: llm
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app, operator: In, values: [sglang, db]}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: litellm}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: portal
+  namespace: llm
+spec:
+  replicas: 1                 # logins are kept in memory, so run only one
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: portal}
+  template:
+    metadata:
+      labels: {app: portal}
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: portal
+          image: ghcr.io/berriai/litellm:v1.114.2    # already has what portal.py needs
+          command: ["python3", "-u", "/portal/portal.py"]
+          env:
+            - {name: LITELLM_URL, value: "http://litellm:4000"}
+            - {name: MODEL, value: qwen3.8-flash}
+            - {name: LLM_HOST, value: '${LLM_HOST}'}
+            - {name: LDAP_CA_FILE, value: /ldap-ca/ca.crt}
+            - {name: LDAP_URL, value: '${LDAP_URL}'}
+            - {name: LDAP_BIND_DN, value: '${LDAP_BIND_DN}'}
+            - {name: LDAP_USER_BASE, value: '${LDAP_USER_BASE}'}
+            - {name: LDAP_NAME_ATTR, value: '${LDAP_NAME_ATTR}'}
+            - {name: LDAP_FILTER, value: '${LDAP_FILTER}'}
+            - {name: RPM, value: '${RPM}'}
+            - {name: TPM, value: '${TPM}'}
+            - {name: PARALLEL, value: '${PARALLEL}'}
+            - {name: KEY_DAYS, value: '${KEY_DAYS}'}
+            - name: LITELLM_MASTER_KEY
+              valueFrom:
+                secretKeyRef: {name: llm-secrets, key: LITELLM_MASTER_KEY}
+            - name: LDAP_BIND_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: llm-secrets, key: LDAP_BIND_PASSWORD}
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8080}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+          volumeMounts:
+            - {name: code, mountPath: /portal}
+            - {name: ca, mountPath: /ldap-ca}
+      volumes:
+        - name: code
+          configMap: {name: portal-code}
+        - name: ca
+          configMap: {name: ldap-ca}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: portal
+  namespace: llm
+spec:
+  selector: {app: portal}
+  ports:
+    - port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: llm
+  namespace: llm
+  annotations:                # these two lines only matter for ingress-nginx
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+spec:
+  ingressClassName: ${INGRESS_CLASS}
+  tls:
+    - hosts: ["${LLM_HOST}"]
+      secretName: llm-tls
+  rules:
+    - host: "${LLM_HOST}"
+      http:
+        paths:
+          - path: /v1/chat/completions
+            pathType: Exact
+            backend: {service: {name: litellm, port: {number: 4000}}}
+          - path: /v1/completions
+            pathType: Exact
+            backend: {service: {name: litellm, port: {number: 4000}}}
+          - path: /v1/responses
+            pathType: Exact
+            backend: {service: {name: litellm, port: {number: 4000}}}
+          - path: /v1/models
+            pathType: Exact
+            backend: {service: {name: litellm, port: {number: 4000}}}
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: portal, port: {number: 8080}}}

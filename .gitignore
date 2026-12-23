@@ -1,0 +1,8 @@
+# Certificates, keys, backups and private settings never go to GitHub
+*.crt
+*.key
+*.pem
+*.sql.gz
+.env
+settings.local.env
+__pycache__/

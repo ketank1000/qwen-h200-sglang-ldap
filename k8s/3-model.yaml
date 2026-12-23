@@ -1,0 +1,82 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sglang
+  namespace: llm
+spec:
+  replicas: 1
+  strategy: {type: Recreate}      # only one GPU, so stop the old one first
+  selector:
+    matchLabels: {app: sglang}
+  template:
+    metadata:
+      labels: {app: sglang}
+    spec:
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/hostname: ${NODE_NAME}
+      tolerations:
+        - {key: nvidia.com/gpu, operator: Exists}
+      containers:
+        - name: sglang
+          image: lmsysorg/sglang:v1.0.1
+          command: ["python3", "-m", "sglang.launch_server"]
+          args:
+            - --model-path=/models/qwen
+            - --served-model-name=qwen3.8-flash
+            - --host=0.0.0.0
+            - --port=30000
+            - --api-key=$(SGLANG_KEY)
+            - --quantization=auto-round
+            - --ple-offload-embedding        # keep the 51 GB lookup table in RAM
+            - --context-length=131072
+            - --max-running-requests=32
+            - --mem-fraction-static=0.85
+            - --mamba-radix-cache-strategy=extra_buffer
+            - --reasoning-parser=qwen3
+            - --tool-call-parser=qwen3_coder
+          env:
+            - name: SGLANG_KEY
+              valueFrom:
+                secretKeyRef: {name: llm-secrets, key: SGLANG_KEY}
+            - {name: HF_HUB_OFFLINE, value: "1"}
+          securityContext:
+            capabilities:
+              add: [IPC_LOCK]                # allows the table to stay in RAM
+          ports:
+            - containerPort: 30000
+          resources:
+            requests: {cpu: "8", memory: 80Gi, nvidia.com/gpu: "1"}
+            limits: {memory: 120Gi, nvidia.com/gpu: "1"}
+          startupProbe:                      # up to 60 minutes for the first start
+            httpGet: {path: /health, port: 30000}
+            periodSeconds: 15
+            timeoutSeconds: 10
+            failureThreshold: 240
+          readinessProbe:
+            httpGet: {path: /health, port: 30000}
+            periodSeconds: 15
+            timeoutSeconds: 10
+          livenessProbe:
+            httpGet: {path: /health, port: 30000}
+            periodSeconds: 60
+            timeoutSeconds: 30
+            failureThreshold: 5
+          volumeMounts:
+            - {name: model, mountPath: /models, readOnly: true}
+            - {name: shm, mountPath: /dev/shm}
+      volumes:
+        - name: model
+          persistentVolumeClaim: {claimName: model}
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 16Gi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sglang
+  namespace: llm
+spec:
+  selector: {app: sglang}
+  ports:
+    - port: 30000
