@@ -39,6 +39,27 @@ nano settings.env      # node, web address, LDAP and limits
 
 The full guide, with daily tasks and fixes for common problems, is in [docs/setup-guide.pdf](docs/setup-guide.pdf). It mentions a zip file. If you cloned this repo, you already have the same files.
 
+## Admin page
+
+The LiteLLM admin page is not on the public address. Only people with `kubectl` access can open it. The first command prints the password. Keep the second one running, then open `http://localhost:4000/ui` and log in as `admin`:
+
+```bash
+kubectl -n llm get secret llm-secrets -o jsonpath='{.data.LITELLM_MASTER_KEY}' | base64 -d; echo
+kubectl -n llm port-forward svc/litellm 4000:4000
+```
+
+This password controls everything, so do not share it.
+
+## Usage reports
+
+Save requests and tokens per person for one month as a CSV file:
+
+```bash
+./usage-report.sh 2026-12
+```
+
+The admin page shows the same under **Usage**. Cost shows as $0 because no price is set, so use tokens and requests. Prompts and answers are not saved by default.
+
 ## Files
 
 | File | What it does |
@@ -46,6 +67,7 @@ The full guide, with daily tasks and fixes for common problems, is in [docs/setu
 | `settings.env` | The only file you need to edit |
 | `setup.sh` | Installs everything |
 | `portal.py` | Key page, and removal of people who left the LDAP group |
+| `usage-report.sh` | Monthly usage per person as a CSV file |
 | `k8s/` | Kubernetes files |
 
 ## Keep private things private

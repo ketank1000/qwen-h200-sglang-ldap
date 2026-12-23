@@ -6,3 +6,4 @@
 .env
 settings.local.env
 __pycache__/
+usage-*.csv
